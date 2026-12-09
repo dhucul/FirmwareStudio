@@ -10,7 +10,7 @@ public readonly record struct RamSection(string Name, long Offset);
 /// The executable code bank found inside the RAM image: an 8051/MCS-51 microcode region and the
 /// mapping between its file offset and the CPU's runtime code address. For the MT62xx the dump
 /// captures runtime <c>0xC000–0xFFFF</c> then <c>0x0000–0x5FFF</c>, so
-/// <c>runtime = fileOffset + RuntimeDelta (mod 0x10000)</c> with <see cref="RuntimeDelta"/> = -0x4000.
+/// <c>runtime = bankRelativeOffset + RuntimeDelta (mod 0x10000)</c> with <see cref="RuntimeDelta"/> = -0x4000.
 /// </summary>
 public sealed class CodeBankInfo
 {
@@ -65,7 +65,7 @@ public sealed class OpticalRamImageInfo
             sb.Append($"Write-strategy table for {Media.Count} media types. ");
         if (CodeBank is { } cb)
             sb.Append($"Embeds a {cb.Length / 1024} KiB {cb.Arch} code bank at 0x{cb.Offset:X} " +
-                      $"(runtime = fileOffset {(cb.RuntimeDelta < 0 ? "-" : "+")} 0x{Math.Abs(cb.RuntimeDelta):X4}; " +
+                      $"(runtime = bankRelativeOffset {(cb.RuntimeDelta < 0 ? "-" : "+")} 0x{Math.Abs(cb.RuntimeDelta):X4}; " +
                       $"{cb.TargetsAligned}/{cb.TargetsTotal} call/jump targets aligned). ");
         sb.Append("These structures are consistent with controller RAM; this analysis does not establish firmware provenance or a flashable ROM.");
         return sb.ToString();
@@ -109,7 +109,7 @@ public static class OpticalRamImage
             Model = model,
             FirmwareRev = rev,
             BuildDate = build,
-            Serial = DetectSerial(ascii, model),
+            Serial = DetectSerial(ascii, model, ct),
             Oem = DetectOem(ascii),
             Sections = DetectSections(data),
             Media = DetectMedia(data),
@@ -122,13 +122,14 @@ public static class OpticalRamImage
     /// Rebuild a flat 64 KiB 8051 code image from the controller-RAM dump, undoing the controller's bank
     /// mapping so every CPU code address holds its real byte — ready to open in an 8051 disassembler at
     /// base 0 (no more zero-padding wall or unresolved cross-bank branches). The dump captures the code
-    /// bank at <see cref="CodeBankInfo.Offset"/> with <c>runtime = fileOffset + RuntimeDelta (mod 0x10000)</c>
+    /// bank at <see cref="CodeBankInfo.Offset"/> with <c>runtime = bankRelativeOffset + RuntimeDelta (mod 0x10000)</c>
     /// (MT62xx: RuntimeDelta = -0x4000), so CPU address R reads bank offset <c>(R - RuntimeDelta) &amp; 0xFFFF</c>;
     /// addresses the dump doesn't cover read as zero (the un-captured bank).
     /// </summary>
     public static byte[] BuildFlat8051Image(byte[] data, CodeBankInfo bank)
     {
         ArgumentNullException.ThrowIfNull(data);
+        ArgumentNullException.ThrowIfNull(bank);
         var img = new byte[0x10000];
         long declaredEnd = bank.Length > 0 && bank.Offset <= long.MaxValue - bank.Length
             ? bank.Offset + bank.Length
@@ -151,6 +152,9 @@ public static class OpticalRamImage
     /// </summary>
     public static byte[]? ExtractDataRegion(byte[] data, CodeBankInfo bank, out int fileOffset)
     {
+        ArgumentNullException.ThrowIfNull(data);
+        ArgumentNullException.ThrowIfNull(bank);
+        if (bank.Offset < 0 || bank.Offset > data.LongLength) throw new ArgumentOutOfRangeException(nameof(bank));
         int start = FindDataRegionStart(data, bank.Offset);
         int len = (int)bank.Offset - start;
         fileOffset = start;
@@ -172,6 +176,7 @@ public static class OpticalRamImage
             if (data[p] == 0) zeros++;
             else { if (zeros > maxZeros) { maxZeros = zeros; start = p; } zeros = 0; }
         }
+        if (zeros > maxZeros && zeros >= 0x1000) return end;
         return maxZeros >= 0x1000 ? start : 0;   // require a real gap; else the block starts at the top
     }
 
@@ -191,33 +196,39 @@ public static class OpticalRamImage
         var r = MatchIdentity(ascii);
         if (r.Item2 is not null) return r;
         // fall back to the word-swapped shadow
-        string swapped = ToAsciiShadow(Deswap(data), ct);
+        string swapped = ToAsciiShadow(data, ct, swapWords: true);
         return MatchIdentity(swapped);
     }
 
     private static (string?, string?, string?, string?) MatchIdentity(string ascii)
     {
-        var m = Regex.Match(ascii, @"(19|20)\d{2}/\d{2}/\d{2}([ \d:]{0,6})");
-        if (!m.Success || m.Index < 28) return (null, null, null, null);
-        int s = m.Index - 28;
-        string vendor = ascii.Substring(s, 8).Trim();
-        string product = ascii.Substring(s + 8, 16).Trim();
-        string rev = ascii.Substring(s + 24, 4).Trim();
-        string build = m.Value.Trim();
-        // sanity: vendor/product should be mostly printable identifier chars
-        if (product.Length < 2 || !vendor.All(c => c is >= ' ' and < (char)127)) return (null, null, null, null);
-        return (Nz(vendor), Nz(product), Nz(rev), Nz(build));
+        foreach (Match m in Regex.Matches(ascii, @"(?:19|20)\d{2}/\d{2}/\d{2}([ \d:]{0,6})"))
+        {
+            if (m.Index < 28) continue;
+            string fields = ascii.Substring(m.Index - 28, 28);
+            if (fields.Contains('\n')) continue;
+            string vendor = fields[..8].Trim();
+            string product = fields.Substring(8, 16).Trim();
+            if (product.Length < 2) continue;
+            return (Nz(vendor), product, Nz(fields[24..]), Nz(m.Value));
+        }
+        return (null, null, null, null);
     }
 
     // The drive serial appears (plain and word-swapped) as a 10–14 char alnum token, repeated,
     // and distinct from the model. Pick the most frequent such token.
-    private static string? DetectSerial(string ascii, string? model)
+    private static string? DetectSerial(string ascii, string? model, CancellationToken ct)
     {
         var counts = new Dictionary<string, int>();
-        foreach (Match m in Regex.Matches(ascii, @"[0-9A-Z]{10,14}"))
+        string? compactModel = model?.Replace(" ", "");
+        var serialPattern = new Regex(@"(?<![0-9A-Z])[0-9A-Z]{10,14}(?![0-9A-Z])");
+        foreach (var m in serialPattern.EnumerateMatches(ascii))
         {
-            string t = m.Value;
-            if (model is not null && model.Replace(" ", "").Contains(t)) continue;
+            ct.ThrowIfCancellationRequested();
+            string t = ascii.Substring(m.Index, m.Length);
+            if (compactModel?.Contains(t) == true) continue;
+            // Omit an uncertain serial when the candidate population exceeds the analysis budget.
+            if (counts.Count >= 32768 && !counts.ContainsKey(t)) return null;
             counts[t] = counts.GetValueOrDefault(t) + 1;
         }
         return counts.Where(kv => kv.Value >= 2).OrderByDescending(kv => kv.Value)
@@ -258,6 +269,7 @@ public static class OpticalRamImage
             // boundary (non-alnum byte follows) so every media type is found, not just the first hit.
             for (int p = IndexOf(data, needle, from, to); p >= 0; p = IndexOf(data, needle, p + 1, to))
             {
+                if (p > 0 && char.IsAsciiLetterOrDigit((char)data[p - 1])) continue;
                 int after = p + needle.Length < data.Length ? data[p + needle.Length] : 0;
                 bool boundary = !(after is (>= 48 and <= 57) or (>= 65 and <= 90) or (>= 97 and <= 122));
                 if (boundary) { media.Add(name); break; }
@@ -345,7 +357,7 @@ public static class OpticalRamImage
                     if (starts.Contains(absOff)) aligned++;
                 }
             }
-            if (aligned > best.a) best = (delta, aligned, tot);
+            if (delta == 0 || aligned > best.a || (aligned == best.a && tot > best.t)) best = (delta, aligned, tot);
         }
         return best;
     }
@@ -368,37 +380,34 @@ public static class OpticalRamImage
         int hi = op & 0xF0, lo = op & 0x0F;
         if (lo >= 0x08 && hi is 0x00 or 0x10 or 0x20 or 0x30 or 0x40 or 0x50 or 0x60
             or 0x90 or 0xC0 or 0xE0 or 0xF0) return 1;
+        if (lo is 6 or 7 && hi is 0x20 or 0x30 or 0x40 or 0x50 or 0x60 or 0x90) return 1;
         if (op is >= 0xB8 and <= 0xBF) return 3;
         if (op is >= 0xD8 and <= 0xDF) return 2;
         return 2;
     }
 
     // ---- helpers ----
-    private static string ToAsciiShadow(ReadOnlySpan<byte> data, CancellationToken ct)
-    {
-        var sb = new StringBuilder(data.Length);
-        for (int i = 0; i < data.Length; i++)
+    private static string ToAsciiShadow(byte[] data, CancellationToken ct, bool swapWords = false)
+        => string.Create(data.Length, (data, ct, swapWords), static (chars, state) =>
         {
-            if ((i & 0xFFFF) == 0) ct.ThrowIfCancellationRequested();
-            byte b = data[i];
-            sb.Append(b is >= 0x20 and < 0x7f ? (char)b : '\n');
-        }
-        return sb.ToString();
-    }
+            for (int i = 0; i < chars.Length; i++)
+            {
+                if ((i & 0xFFFF) == 0) state.ct.ThrowIfCancellationRequested();
+                int source = state.swapWords && (i ^ 1) < chars.Length ? i ^ 1 : i;
+                byte b = state.data[source];
+                chars[i] = b is >= 0x20 and < 0x7f ? (char)b : '\n';
+            }
+        });
 
     private static string? Nz(string s) { s = s.Trim(); return s.Length == 0 ? null : s; }
 
     private static int IndexOf(byte[] hay, byte[] needle, int start, int end = -1)
     {
-        if (end < 0) end = hay.Length;
-        end = Math.Min(end, hay.Length - needle.Length);
-        for (int i = Math.Max(0, start); i <= end; i++)
-        {
-            bool ok = true;
-            for (int j = 0; j < needle.Length; j++)
-                if (hay[i + j] != needle[j]) { ok = false; break; }
-            if (ok) return i;
-        }
+        int stop = end < 0 ? hay.Length : Math.Min(end, hay.Length);
+        start = Math.Max(start, 0);
+        if (start >= stop) return -1;
+        int relative = hay.AsSpan(start, stop - start).IndexOf(needle);
+        if (relative >= 0) return start + relative;
         return -1;
     }
 }

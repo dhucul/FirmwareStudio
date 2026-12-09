@@ -14,11 +14,11 @@ if (args.Length >= 1 && args[0].Equals("sweep", StringComparison.OrdinalIgnoreCa
 
 // Characterise an existing dump: `... -- analyze <dump.bin>`. Shows what a mostly-zero image really contains.
 if (args.Length >= 1 && args[0].Equals("analyze", StringComparison.OrdinalIgnoreCase))
-    return FirmwareStudio.Smoke.Sweep.Analyze(args.Length >= 2 ? args[1] : null);
+    return RunFile(FirmwareStudio.Smoke.Sweep.Analyze);
 
 // Parse a PLDS/Lite-On firmware update image: `... -- fwfile <image.1KN>`.
 if (args.Length >= 1 && args[0].Equals("fwfile", StringComparison.OrdinalIgnoreCase))
-    return FirmwareStudio.Smoke.Sweep.Firmware(args.Length >= 2 ? args[1] : null);
+    return RunFile(FirmwareStudio.Smoke.Sweep.Firmware);
 
 // Run the real 0xF1 cache extraction (verifies raw capture preservation on live hardware): `... -- cache [D]`.
 if (args.Length >= 1 && args[0].Equals("cache", StringComparison.OrdinalIgnoreCase))
@@ -31,6 +31,21 @@ if (args.Length >= 1 && args[0].Equals("auto", StringComparison.OrdinalIgnoreCas
 // Full extraction-method diagnostic — try every method and report results: `... -- diagnose [D]`.
 if (args.Length >= 1 && args[0].Equals("diagnose", StringComparison.OrdinalIgnoreCase))
     return FirmwareStudio.Smoke.Sweep.Diagnose(args.Length >= 2 ? args[1] : null);
+
+int RunFile(Func<string?, int> entry)
+{
+    try { return entry(args.Length >= 2 ? args[1] : null); }
+    catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine(ex.Message);
+        return 2;
+    }
+}
+if (args.Length != 0)
+{
+    Console.Error.WriteLine("Unknown command. Use analyze, fwfile, sweep, cache, auto or diagnose.");
+    return 1;
+}
 
 Console.WriteLine("FirmwareStudio smoke test");
 Console.WriteLine("=========================\n");
@@ -249,7 +264,7 @@ using (dev)
     {
         var desc = dev.SendCommand(ScsiCommand.ReadBufferDescriptor(b), ScsiDirection.In, new byte[4],
             note: $"READ BUFFER descriptor id={b}");
-        int cap = desc.Good && desc.Data is { Length: >= 4 } dd && desc.TransferredLength >= 4
+        int cap = desc.Good && desc.ValidTransferLength && desc.Data is { Length: >= 4 } dd && desc.TransferredLength >= 4
             ? ScsiCommand.ReadBe24(dd, 1)
             : 0;
         Console.WriteLine($"   buffer {b}: {(desc.Good ? $"capacity {cap:N0} bytes" : desc.StatusText)}");
@@ -261,7 +276,7 @@ using (dev)
         int len = Math.Min(64, firstCap);
         var read = dev.SendCommand(ScsiCommand.ReadBufferData(bid, 0, len), ScsiDirection.In, new byte[len],
             note: $"READ BUFFER data id={bid} off=0 len={len}");
-        if (read.Good && read.Data is not null && read.TransferredLength > 0)
+        if (read.Good && read.ValidTransferLength && read.Data is not null && read.TransferredLength > 0)
         {
             int got = Math.Min(read.TransferredLength, read.Data.Length);
             Console.WriteLine($"\nFirst {got} bytes of buffer {bid}:");
@@ -283,7 +298,8 @@ using (dev)
             var r = dev.SendCommand(ScsiCommand.MediaTekReadCache(off, 0x4000), ScsiDirection.In,
                 new byte[0x4000], note: $"MediaTek 0xF1 off={off}");
             if (!r.Good || r.Data is null) { Console.WriteLine($"   off {off}: {r.StatusText}"); break; }
-            int got = r.TransferredLength; if (got < 0 || got > 0x4000) got = 0x4000;
+            if (!r.ValidTransferLength) { Console.WriteLine("Invalid transfer count."); break; }
+            int got = r.TransferredLength;
             if (got == 0) { Console.WriteLine($"   off {off}: GOOD but 0 bytes"); break; }
             totalBytes += got;
             for (int i = 0; i < got; i++) if (r.Data[i] != 0) nonZero++;
@@ -300,17 +316,17 @@ using (dev)
         {
             var r = dev.SendCommand(ScsiCommand.ReadBufferMicrocode(0x00, off, 256), ScsiDirection.In,
                 new byte[256], note: $"MTK flash read (0x3C/6) off=0x{off:X} len=0x100");
-            if (!r.Good || r.Data is null)
+            if (!r.Good || !r.ValidTransferLength || r.TransferredLength == 0 || r.Data is null)
             {
                 Console.WriteLine($"   off 0x{off:X4}: {r.StatusText}"
                     + (r.SenseInfo.Key == 0x05 ? "  → drive does not implement mode 6 (not a MTK flash-download drive)" : ""));
                 continue;
             }
             int meaningful = 0;
-            foreach (var b in r.Data) if (b != 0x00 && b != 0xFF) meaningful++;
-            Console.WriteLine($"   off 0x{off:X4}: {r.Data.Length} bytes, {100.0 * meaningful / r.Data.Length:F0}% firmware-like (non-0x00/0xFF)"
+            foreach (var b in r.Data.AsSpan(0, r.TransferredLength)) if (b != 0x00 && b != 0xFF) meaningful++;
+            Console.WriteLine($"   off 0x{off:X4}: {r.TransferredLength} bytes, {100.0 * meaningful / r.TransferredLength:F0}% firmware-like (non-0x00/0xFF)"
                 + (meaningful > 0 ? "  → flash read WORKS on this drive." : "  → empty/erased here."));
-            Console.WriteLine("      " + Convert.ToHexString(r.Data.AsSpan(0, Math.Min(32, r.Data.Length))));
+            Console.WriteLine("      " + Convert.ToHexString(r.Data.AsSpan(0, Math.Min(32, r.TransferredLength))));
         }
     }
 
@@ -326,7 +342,7 @@ using (dev)
     var pattern = new byte[4096];
     for (int i = 0; i < pattern.Length; i++) pattern[i] = (byte)(i & 0xFF);
     var synthetic = ExtractionResult.Ok("selftest", "DumpWriter self-test", pattern, "test pattern", "synthetic 4 KiB dump");
-    string dir = Path.Combine(Path.GetTempPath(), "fwstudio-smoke");
+    string dir = Directory.CreateTempSubdirectory("fwstudio-smoke-").FullName;
     string binPath = Path.Combine(dir, DumpWriter.BuildStem(id, DateTime.UtcNow) + ".selftest.bin");
     var files = DumpWriter.Write(binPath, synthetic, id, chip, logger.Entries, DateTime.UtcNow);
     long binLen = new FileInfo(files.BinPath).Length;
@@ -338,7 +354,9 @@ using (dev)
     bool ok = binLen == 4096 && jsonLen > 0 && logLen > 0;
     Console.WriteLine(ok ? "[OK]   DumpWriter produced staged .bin + .json + .log outputs." : "[FAIL] DumpWriter output wrong.");
     if (!ok) failures++;
-    try { Directory.Delete(dir, recursive: true); } catch { /* leave temp files if in use */ }
+    try { File.Delete(files.BinPath); File.Delete(files.SidecarPath);
+          if (files.LogPath is not null) File.Delete(files.LogPath);
+          Directory.Delete(dir); } catch { /* leave temp files if in use */ }
 }
 
 // Per-drive vendor-command fingerprint across ALL drives (read-only) — the definitive diagnostic: chipset
@@ -373,7 +391,8 @@ foreach (var d in drives)
                 var s = ndev.SendCommand(ScsiCommand.MediaTekReadCache(off, 0x4000), ScsiDirection.In,
                     new byte[0x4000], timeoutSec: 8, note: $"0xF1 off=0x{off:X}");
                 if (!s.Good || s.Data is null) break;
-                int got = s.TransferredLength; if (got < 0 || got > 0x4000) got = 0x4000;
+                if (!s.ValidTransferLength) { Console.WriteLine("Invalid transfer count."); break; }
+            int got = s.TransferredLength;
                 if (got == 0) break;
                 tot += got;
                 for (int i = 0; i < got; i++) { byte b = s.Data[i]; if (b != 0x00 && b != 0xFF) nz++; }
@@ -408,7 +427,7 @@ foreach (var d in drives)
                 }
                 // A real IDENTIFY response has DRDY (status bit 6) set or returns a model string; an IOCTL that
                 // "succeeds" with status 0x00 and an empty model (e.g. a virtual drive) did not really execute.
-                bool ready = (ata.Status & 0x40) != 0 || model.Length > 0;
+                bool ready = !ata.DriveError && ata.Data?.Length == 512 && ((ata.Status & 0x40) != 0 || model.Length > 0);
                 Console.WriteLine($"      ATA pass-through (0xA1)  : {(ready ? "OK" : "accepted-but-idle")} status=0x{ata.Status:X2} model='{model}'"
                     + (ready ? " → raw ATA WORKS (channel open)." : " → IOCTL accepted but no real ATA response."));
             }

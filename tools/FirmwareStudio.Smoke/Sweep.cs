@@ -81,7 +81,12 @@ public static class Sweep
             var buf = new byte[size];
             var r = dev.SendCommand(cdb(size), ScsiDirection.In, buf, timeoutSec: 12, note: title);
             int got = r.TransferredLength;
-            int show = got < 0 || got > size ? size : got;
+            if (!r.Good || !r.ValidTransferLength)
+            {
+                Console.WriteLine($"   req={size} got={got} {r.StatusText}; no validated payload");
+                continue;
+            }
+            int show = got;
 
             long data = 0;
             for (int i = 0; i < show; i++)
@@ -422,7 +427,7 @@ public static class Sweep
             Console.WriteLine($"   0x{off:X7}: {text}");
 
         if (a.RepeatPeriod is int p)
-            Console.WriteLine($"\nTip: the unique data is the first ~{p / 1024} KiB (0x0..0x{p:X}); the rest is a {data.Length / p}× mirror.");
+            Console.WriteLine($"\nTip: the captured bytes repeat at a tested period of {p:N0} bytes. Physical aliasing is unverified.");
         return 0;
     }
 }

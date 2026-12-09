@@ -19,7 +19,7 @@ public readonly struct SenseData
     /// ILLEGAL REQUEST / INVALID COMMAND OPERATION CODE (asc=0x20): the opcode is genuinely
     /// not implemented by this firmware. This is the only "not supported" verdict.
     /// </summary>
-    public bool OpcodeUnsupported => IllegalRequest && Asc == 0x20;
+    public bool OpcodeUnsupported => IllegalRequest && Asc == 0x20 && Ascq == 0;
 
     /// <summary>
     /// ILLEGAL REQUEST / INVALID FIELD IN CDB (asc=0x24): the drive *recognised* the opcode
@@ -28,7 +28,7 @@ public readonly struct SenseData
     /// PLEXTOR PX-891SAF PLUS, whose 0xDF servo/quality sub-commands answer asc=24 when a required
     /// field (e.g. an LBA) is left zero, versus asc=20 for a truly-absent opcode.
     /// </summary>
-    public bool FieldInvalid => IllegalRequest && Asc == 0x24;
+    public bool FieldInvalid => IllegalRequest && Asc == 0x24 && Ascq == 0;
 
     private SenseData(byte key, byte asc, byte ascq, bool present)
     {
@@ -44,9 +44,11 @@ public readonly struct SenseData
             if (sense.Length < 4) return default;
             return new SenseData((byte)(sense[1] & 0x0F), sense[2], sense[3], true);
         }
-        if (rc is not (0x70 or 0x71) || sense.Length < 14) return default;
+        if (rc is not (0x70 or 0x71) || sense.Length < 8) return default;
         // fixed format
-        return new SenseData((byte)(sense[2] & 0x0F), sense[12], sense[13], true);
+        int valid = Math.Min(sense.Length, 8 + sense[7]);
+        return new SenseData((byte)(sense[2] & 0x0F), valid >= 14 ? sense[12] : (byte)0,
+            valid >= 14 ? sense[13] : (byte)0, true);
     }
 
     /// <summary>Human text for the common sense keys and a few notable ASC/ASCQ pairs.</summary>

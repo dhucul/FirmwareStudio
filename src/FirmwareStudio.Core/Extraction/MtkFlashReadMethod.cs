@@ -96,7 +96,7 @@ public sealed class MtkFlashReadMethod : IFirmwareExtractionMethod
         }
         ct.ThrowIfCancellationRequested();
         byte[] data = output.ToArray();
-        string summary = $"Captured raw addresses 0x000000..0x{data.Length:X6} ({data.Length:N0} bytes); {stop}. " +
+        string summary = $"Captured raw addresses [0x000000, 0x{data.Length:X6}) ({data.Length:N0} bytes); {stop}. " +
             "Zero-filled and erased spans are preserved; this is not a verified full ROM.";
         const string label = "raw MediaTek controller flash window";
         return data.Length == MaxSize

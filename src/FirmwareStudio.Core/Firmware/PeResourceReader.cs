@@ -53,13 +53,17 @@ internal static class PeResourceReader
             if (offset > (long)resourceSize - size || !Fits(baseOffset + offset, size)) throw new InvalidDataException("PE resource reference is outside its directory.");
             return checked((int)(baseOffset + offset));
         }
+        var names = new Dictionary<uint, string>();
+        long nameChars = 0;
         string Name(uint value)
         {
             if ((value & 0x80000000) == 0) return value.ToString();
             uint relative = value & 0x7FFFFFFF;
+            if (names.TryGetValue(relative, out var cached)) return cached;
             int position = Relative(relative, 2), length = U16(position);
             Relative(relative, 2L + 2L * length);
-            return Encoding.Unicode.GetString(pe, position + 2, length * 2);
+            if ((nameChars += length) > 512 * 1024) throw new InvalidDataException("PE resource names exceed the text budget.");
+            return names[relative] = Encoding.Unicode.GetString(pe, position + 2, length * 2);
         }
         var visited = new HashSet<uint>();
         int entriesRead = 0;

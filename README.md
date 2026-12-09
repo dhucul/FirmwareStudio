@@ -59,8 +59,7 @@ adapter + a SOIC-8 test clip:
 - **Read flash** → revalidate JEDEC ID on the reopened adapter → `READ (0x03)` in 4 KB blocks over SPI → full ROM to `.bin` + JSON sidecar.
 
 Only works if the firmware is in an *external* SPI NOR flash (not inside the controller MCU). **Voltage
-warning:** the flash is 3.3 V; many CH341A clones output 5 V and can destroy the chip — use a 3.3 V-safe
-adapter. This path requires the physical adapter, so it is untested in CI; it degrades gracefully (a clear
+warning:** identify the chip marking and check its datasheet before applying power. Match both supply and logic levels to the part, including 1.8 V variants. This path requires the physical adapter, so it is untested in CI; it degrades gracefully (a clear
 "install the driver / no adapter" message) when no adapter is present.
 
 ## Firmware update-image analysis (`.1KN` / `.1JN`)
@@ -133,7 +132,7 @@ The SCSI layer is a C# P/Invoke port of the pass-through code in the native Opti
   require a connected drive.
 - The .NET 10 SDK when building from source. The packaged installer is self-contained and does not
   require a separate .NET runtime.
-- For direct SPI reads, a CH341A adapter, a 3.3 V-safe connection, and the 64-bit WCH CH341PAR DLL and
+- For direct SPI reads, a CH341A adapter, a voltage-matched connection, and the 64-bit WCH CH341PAR DLL and
   driver described in [`src/FirmwareStudio.Wpf/third_party/README.md`](src/FirmwareStudio.Wpf/third_party/README.md).
 
 ## Capture integrity and file analysis
@@ -189,7 +188,7 @@ dotnet test tests/FirmwareStudio.Core.Tests -c Debug
 # MediaTek cache sample, orchestrator + DumpWriter round-trip.
 dotnet run --project tools/FirmwareStudio.Smoke
 
-# Same checks headless from the GUI exe:
+# Headless GUI executable check for native layout and drive enumeration:
 FirmwareStudio.exe --smoke-scsi
 ```
 

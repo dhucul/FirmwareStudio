@@ -60,8 +60,8 @@ public sealed class MediaTekCacheReadMethod : IFirmwareExtractionMethod
         }
         ct.ThrowIfCancellationRequested();
         byte[] data = output.ToArray();
-        string summary = $"Captured raw addresses 0x000000..0x{data.Length:X6} ({data.Length:N0} bytes); {stop}. " +
-            "Zero-filled spans and repeated bytes are preserved. " + DumpAnalyzer.Analyze(data).Verdict();
+        string summary = $"Captured raw addresses [0x000000, 0x{data.Length:X6}) ({data.Length:N0} bytes); {stop}. " +
+            "Zero-filled spans and repeated bytes are preserved. " + DumpAnalyzer.Analyze(data, ct: ct).Verdict();
         const string label = "raw controller RAM/cache (may include disc data; not a verified ROM)";
         return data.Length == MaxSize
             ? ExtractionResult.Ok(Id, DisplayName, data, label, summary)

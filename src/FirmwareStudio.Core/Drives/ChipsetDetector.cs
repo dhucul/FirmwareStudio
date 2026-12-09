@@ -57,14 +57,14 @@ public static class ChipsetDetector
             var probe = dev.SendCommand(ScsiCommand.MediaTekReadCache(0, 64), ScsiDirection.In,
                 new byte[64], timeoutSec: 10, note: "chipset probe: MediaTek 0xF1 read-cache");
             var s = probe.SenseInfo;
-            bool rejected = probe.DeviceIoOk && s.OpcodeUnsupported;
+            bool rejected = probe.DeviceIoOk && probe.ScsiStatus == 2 && s.OpcodeUnsupported;
 
             if (rejected)
             {
                 evidence.Add("MediaTek 0xF1 rejected (INVALID COMMAND OPERATION CODE, asc=20) → not a MediaTek cache-read drive.");
                 if (family == ChipsetFamily.MediaTek) { conf = Math.Min(conf, 45); }
             }
-            else if (probe.DeviceIoOk && s.FieldInvalid)
+            else if (probe.DeviceIoOk && probe.ScsiStatus == 2 && s.FieldInvalid)
             {
                 // asc=24: the drive recognised 0xF1 but rejected a field → it IS a MediaTek controller,
                 // though the cache read itself may need different parameters. Confirm the family, but at
@@ -75,7 +75,7 @@ public static class ChipsetDetector
                     name = "MediaTek (confirmed by vendor command)";
                 conf = Math.Max(conf, 85);
             }
-            else if (probe.Good)
+            else if (probe.Good && probe.ValidTransferLength && probe.TransferredLength > 0)
             {
                 // A GOOD completion proves the drive implements the MediaTek cache read. This is the
                 // functional signal (e.g. an "Optiarc" AD-5290S+ that accepts 0xF1 is a MediaTek-based drive,

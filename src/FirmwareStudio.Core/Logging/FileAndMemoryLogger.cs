@@ -21,6 +21,8 @@ public sealed class FileAndMemoryLogger : IScsiLogger, IDisposable
         get { lock (_gate) return _entries.ToArray(); }
     }
 
+    public void ClearEntries() { lock (_gate) _entries.Clear(); }
+
     /// <summary>Begin appending the log to a file. Any prior file is closed first.</summary>
     public void StartFile(string path)
     {

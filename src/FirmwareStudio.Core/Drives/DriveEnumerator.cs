@@ -63,8 +63,10 @@ public static class DriveEnumerator
             byte[] input = new byte[12];
             byte[] output = new byte[1024];
             bool ok = Native.DeviceIoControlBytes(h, Native.IOCTL_STORAGE_QUERY_PROPERTY,
-                input, (uint)input.Length, output, (uint)output.Length, out _, IntPtr.Zero);
-            return ok ? output : null;
+                input, (uint)input.Length, output, (uint)output.Length, out uint returned, IntPtr.Zero);
+            if (!ok || returned < 8 || returned > output.Length) return null;
+            uint declared = BitConverter.ToUInt32(output, 4);
+            return declared < 8 ? null : output[..(int)Math.Min(returned, declared)];
         }
         finally
         {

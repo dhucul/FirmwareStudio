@@ -34,7 +34,7 @@ public partial class MainWindow : Window
     // Hardware (SPI flash) tab state.
     private SpiFlashChip? _hwChip;
     private byte[]? _hwDump;
-    private readonly List<string> _hwLog = new();
+    private IReadOnlyList<string> _hwCaptureLog = Array.Empty<string>();
     private CancellationTokenSource? _hwCts;
 
     private bool _opticalBusy, _hardwareBusy, _closingRequested;
@@ -214,6 +214,7 @@ public partial class MainWindow : Window
 
     private void ClearDriveContext()
     {
+        _logger.ClearEntries();
         _id = null;
         _chip = null;
         _lastResult = null;
@@ -352,7 +353,7 @@ public partial class MainWindow : Window
         _lastRunCommands = Array.Empty<CommandLogEntry>();
         _ramData = null; _ramInfo = null; HexBox.Clear();
         PreviewHeader.Text = "Dump preview";
-        int commandStart = _logger.Entries.Count;
+        _logger.ClearEntries();
         _cts = new CancellationTokenSource();
         SetControlsBusy(true);
         CancelButton.IsEnabled = true;
@@ -390,12 +391,22 @@ public partial class MainWindow : Window
                 : await _orch.RunAsync(dev, _id, _chip, method!, progress, _cts.Token);
             ct.ThrowIfCancellationRequested();
             _lastResult = result;
-            _lastRunCommands = _logger.Entries.Skip(commandStart).ToArray();
+            _lastRunCommands = _logger.Entries;
             ShowResult(result);
+            if (result.Success && result.Firmware is { } bytes)
+            {
+                try
+                {
+                    var parsed = await Task.Run(() => FirmwareFile.Analyze(bytes, ct), ct);
+                    ct.ThrowIfCancellationRequested();
+                    ConfigureRamExport(bytes, parsed);
+                }
+                catch (InvalidDataException ex) { AppendLog("# Payload analysis skipped: " + ex.Message); }
+            }
         }
         catch (OperationCanceledException)
         {
-            StageText.Text = "Cancelled.";
+            StageText.Text = _lastResult?.Success == true ? "Capture available. Preview analysis cancelled." : "Cancelled.";
             AppendLog("# Cancelled.");
         }
         catch (Exception ex)
@@ -425,8 +436,6 @@ public partial class MainWindow : Window
             HexBox.Text = HexDump.Format(result.Firmware);
             SaveButton.IsEnabled = result.ByteCount > 0;
 
-            try { ConfigureRamExport(result.Firmware, FirmwareFile.Analyze(result.Firmware)); }
-            catch (InvalidDataException ex) { AppendLog("# Payload analysis skipped: " + ex.Message); }
         }
         else
         {
@@ -682,7 +691,7 @@ public partial class MainWindow : Window
         busy |= _closingRequested;
         HwDetectButton.IsEnabled = !busy;
         HwIdentifyButton.IsEnabled = !busy;
-        bool validChip = _hwChip is { SizeKnown: true, LooksEmpty: false };
+        bool validChip = _hwChip is { SizeKnown: true, LooksEmpty: false, SizeBytes: <= SpiNorFlash.MaxThreeByteAddress };
         HwReadButton.IsEnabled = !busy && validChip;
         HwSaveButton.IsEnabled = !busy && validChip && _hwDump is not null &&
                                  _hwDump.LongLength == _hwChip!.SizeBytes;
@@ -692,17 +701,28 @@ public partial class MainWindow : Window
 
     // Append a line, following the tail only if the view is already at the bottom — so scrolling up to read
     // or select text isn't yanked away by incoming log lines.
-    private static void AppendConsole(TextBox box, string line)
+    private readonly Dictionary<TextBox, int> _consoleLengths = new();
+    private void AppendConsole(TextBox box, string line)
     {
         bool atBottom = box.ExtentHeight <= box.ViewportHeight
                         || box.VerticalOffset >= box.ExtentHeight - box.ViewportHeight - 4;
+        // Keep the on-screen history bounded independently of the capture sidecar.
+        int length = _consoleLengths.GetValueOrDefault(box);
+        if (length > 1024 * 1024)
+        {
+            string history = box.Text;
+            int newline = history.IndexOf('\n', history.Length / 2);
+            box.Text = newline >= 0 ? history[(newline + 1)..] : "";
+            length = box.Text.Length;
+        }
+        _consoleLengths[box] = length + line.Length + 1;
         box.AppendText(line + "\n");
         if (atBottom) box.ScrollToEnd();
     }
 
     // Clear buttons wipe only the on-screen panes; the saved .log sidecar (from the logger's own history)
     // and the last dump held for Save are left intact.
-    private void OnClearLog(object sender, RoutedEventArgs e) => LogBox.Clear();
+    private void OnClearLog(object sender, RoutedEventArgs e) { LogBox.Clear(); _consoleLengths.Remove(LogBox); }
 
     private void OnClearPreview(object sender, RoutedEventArgs e)
     {
@@ -785,6 +805,11 @@ public partial class MainWindow : Window
                 HwResultText.Foreground = Palette.PeachBrush;
                 HwResultText.Text = "JEDEC ID came back all 0x00/0xFF — check the clip contact, chip orientation, and that the flash is powered.";
             }
+            else if (chip.SizeBytes > SpiNorFlash.MaxThreeByteAddress)
+            {
+                HwStageText.Text = "Four-byte addressing required.";
+                HwResultText.Text = "This flash exceeds the supported 16 MiB read window.";
+            }
             else if (!chip.SizeKnown)
             {
                 HwStageText.Text = "Chip found; size unknown.";
@@ -842,19 +867,26 @@ public partial class MainWindow : Window
             {
                 ct.ThrowIfCancellationRequested();
                 using var d = Ch341Device.Open();
-                return SpiNorFlash.ReadAll(d, chip, progress, HwLogBg, ct);
+                var log = new List<string>();
+                byte[] bytes = SpiNorFlash.ReadAll(d, chip, progress, line =>
+                {
+                    log.Add(line);
+                    HwLogBg(line);
+                }, ct);
+                return (Bytes: bytes, Log: log.ToArray());
             }, ct);
             ct.ThrowIfCancellationRequested();
-            if (data.LongLength != chip.SizeBytes)
+            if (data.Bytes.LongLength != chip.SizeBytes)
                 throw new InvalidDataException(
-                    $"SPI read returned {data.LongLength:N0} bytes; expected {chip.SizeBytes:N0}. The partial dump was discarded.");
-            _hwDump = data;
+                    $"SPI read returned {data.Bytes.LongLength:N0} bytes; expected {chip.SizeBytes:N0}. The partial dump was discarded.");
+            _hwDump = data.Bytes;
+            _hwCaptureLog = data.Log;
             HwProgress.Value = 100;
             HwStageText.Text = "Done.";
             HwResultText.Foreground = Palette.TextBrush;
-            HwResultText.Text = $"Read {data.Length:N0} bytes from {chip.Name}.";
-            HwPreviewHeader.Text = $"Dump preview — {data.Length:N0} bytes";
-            HwHexBox.Text = HexDump.Format(data);
+            HwResultText.Text = $"Read {data.Bytes.Length:N0} bytes from {chip.Name}.";
+            HwPreviewHeader.Text = $"Dump preview — {data.Bytes.Length:N0} bytes";
+            HwHexBox.Text = HexDump.Format(data.Bytes);
         }
         catch (OperationCanceledException)
         {
@@ -894,7 +926,7 @@ public partial class MainWindow : Window
         if (dlg.ShowDialog() != true) return;
         try
         {
-            var files = DumpWriter.WriteHardware(dlg.FileName, _hwDump, _hwChip, _hwLog.ToArray(), now);
+            var files = DumpWriter.WriteHardware(dlg.FileName, _hwDump, _hwChip, _hwCaptureLog, now);
             HwLog($"# Saved: {files.BinPath}");
             HwLog($"# Saved: {files.SidecarPath}");
             HwStageText.Text = "Saved.";
@@ -916,6 +948,7 @@ public partial class MainWindow : Window
     private void ClearHardwareCapture(bool clearChip)
     {
         _hwDump = null;
+        _hwCaptureLog = Array.Empty<string>();
         HwSaveButton.IsEnabled = false;
         HwProgress.Value = 0;
         HwHexBox.Clear();
@@ -932,11 +965,10 @@ public partial class MainWindow : Window
 
     private void HwLog(string line)
     {
-        _hwLog.Add(line);
         AppendConsole(HwLogBox, line);
     }
 
-    private void OnClearHwLog(object sender, RoutedEventArgs e) => HwLogBox.Clear();
+    private void OnClearHwLog(object sender, RoutedEventArgs e) { HwLogBox.Clear(); _consoleLengths.Remove(HwLogBox); }
 
     private void OnClearHwPreview(object sender, RoutedEventArgs e)
     {

@@ -34,7 +34,7 @@ public static class DriveIdentifier
         if (!vpd.Good || !vpd.ValidTransferLength || vpd.Data is not { } d || vpd.TransferredLength < 4 || d[1] != 0x80) return null;
         int available = Math.Min(vpd.TransferredLength, d.Length);
         int len = (d[2] << 8) | d[3];
-        if (len <= 0 || 4 + len > available) len = Math.Max(0, available - 4);
+        if (len == 0 || len > available - 4) return null;
         string serial = Ascii(d, 4, len);
         return string.IsNullOrWhiteSpace(serial) ? null : serial;
     }

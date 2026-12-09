@@ -38,6 +38,7 @@ public static class NecDriveTable
     public sealed class IdentifyResult
     {
         public Signature? Match { get; init; }
+        public string? InconclusiveStatus { get; init; }
         public bool AnyAccepted { get; init; }
         public List<(uint Addr, string Code)> Reads { get; } = new();
     }
@@ -402,13 +403,19 @@ public static class NecDriveTable
         device = device.WithCancellation(ct);
         Signature? match = null;
         bool anyAccepted = false;
+        string? inconclusive = null;
         var reads = new List<(uint Addr, string Code)>();
 
         foreach (uint addr in ProbeAddresses)
         {
             var r = device.SendCommand(ScsiCommand.NecReadRam(false, addr, 0x20), ScsiDirection.In,
                 new byte[0x20], note: $"NEC ReadRAM 0xCC identify off=0x{addr:X}");
-            if (!r.Good || !r.ValidTransferLength || r.Data is null || r.Data.Length < 4 || r.TransferredLength < 4) continue;
+            if (!r.Good || !r.ValidTransferLength || r.Data is null || r.Data.Length < 4 || r.TransferredLength < 4)
+            {
+                if (!(r.DeviceIoOk && r.ScsiStatus == 2 && r.SenseInfo.IllegalRequest))
+                    inconclusive ??= r.Good ? "invalid or incomplete signature" : r.StatusText;
+                continue;
+            }
             anyAccepted = true;
             string code = Encoding.ASCII.GetString(r.Data, 0, 4);
             reads.Add((addr, code));
@@ -417,7 +424,7 @@ public static class NecDriveTable
                     if (s.ProbeAddress == addr && s.Code == code) { match = s; break; }
         }
 
-        var result = new IdentifyResult { Match = match, AnyAccepted = anyAccepted };
+        var result = new IdentifyResult { Match = match, AnyAccepted = anyAccepted, InconclusiveStatus = inconclusive };
         result.Reads.AddRange(reads);
         return result;
     }

@@ -61,12 +61,6 @@ public static class DumpAnalyzer
     {
         ct.ThrowIfCancellationRequested();
         long nonZero = 0;
-        for (int i = 0; i < data.Length; i++)
-        {
-            if ((i & 0xFFFF) == 0) ct.ThrowIfCancellationRequested();
-            if (data[i] != 0) nonZero++;
-        }
-
         // Region map (256 KiB granularity), only slices that carry data.
         var regions = new List<DumpRegion>();
         for (int r = 0; r < data.Length; r += RegionSize)
@@ -75,23 +69,25 @@ public static class DumpAnalyzer
             int end = Math.Min(r + RegionSize, data.Length);
             long c = 0;
             for (int i = r; i < end; i++) if (data[i] != 0) c++;
+            nonZero += c;
             if (c > 0) regions.Add(new DumpRegion(r, end, c));
         }
 
         // ASCII strings (>= minStringLen printable run).
         var strings = new List<(long, string)>();
-        var sb = new StringBuilder();
+        const int previewLimit = 256;
         int start = 0;
         for (int i = 0; i <= data.Length && strings.Count < maxStrings; i++)
         {
             if ((i & 0xFFFF) == 0) ct.ThrowIfCancellationRequested();
-            int c = i < data.Length ? data[i] : 0;
-            if (c is >= 32 and < 127) { if (sb.Length == 0) start = i; sb.Append((char)c); }
-            else
+            if (i < data.Length && data[i] is >= 32 and < 127) continue;
+            int length = i - start;
+            if (length >= minStringLen && length > 0)
             {
-                if (sb.Length >= minStringLen) strings.Add((start, sb.ToString().Trim()));
-                sb.Clear();
+                string preview = Encoding.ASCII.GetString(data, start, Math.Min(previewLimit, length)).Trim();
+                strings.Add((start, length > previewLimit ? preview + "…" : preview));
             }
+            start = i + 1;
         }
 
         return new DumpAnalysis

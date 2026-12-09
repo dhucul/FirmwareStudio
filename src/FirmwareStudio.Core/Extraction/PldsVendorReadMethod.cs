@@ -91,14 +91,15 @@ public sealed class PldsVendorReadMethod : IFirmwareExtractionMethod
         var probe = device.SendCommand(ScsiCommand.PldsVendor(ReadMode, StateBufferId, 0x20, 0x00),
             ScsiDirection.In, new byte[12], note: "PLDS 0xDF drive-state read (probe)");
         var s = probe.SenseInfo;
-        if (probe.DeviceIoOk && s.OpcodeUnsupported)
+        if (probe.DeviceIoOk && probe.ScsiStatus == 2 && s.OpcodeUnsupported)
             return ExtractionResult.Unsupported(Id, DisplayName,
                 "The drive rejected the PLDS 0xDF vendor command (INVALID COMMAND OPERATION CODE, asc=20). " +
                 "It does not implement 0xDF — not a PLDS/Lite-On (MediaTek) vendor-command drive.");
         if (!probe.DeviceIoOk)
             return ExtractionResult.Failed(Id, DisplayName,
                 $"Could not issue the 0xDF vendor command ({probe.StatusText}).");
-        if (!probe.Good && !s.FieldInvalid)
+        bool hasData = probe.Good && probe.ValidTransferLength && probe.TransferredLength > 0;
+        if (!hasData && !(probe.ScsiStatus == 2 && s.FieldInvalid))
             return ExtractionResult.Failed(Id, DisplayName,
                 $"The 0xDF support probe was inconclusive ({probe.StatusText}); the broad buffer sweep was " +
                 "not attempted. Retry after the drive is ready.");
@@ -169,7 +170,7 @@ public sealed class PldsVendorReadMethod : IFirmwareExtractionMethod
                 long nz = CountNonZero(r.Data, got);
                 if (nz > 0 && got >= best.Data.Length)
                     best = new Slot(slot.BufferId, slot.Arg3, r.Data[..got], nz);
-                if (nz > 0) break;
+                if (nz > 0 && got == requested) break;
             }
             deepResults.Add(best);
             progress.Report(new ExtractionProgress(50 + (int)(49L * (si + 1) / discovered.Count),

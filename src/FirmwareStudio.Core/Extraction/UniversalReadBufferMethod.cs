@@ -33,24 +33,30 @@ public sealed class UniversalReadBufferMethod : IFirmwareExtractionMethod
         device = device.WithCancellation(ct);
         progress.Report(new ExtractionProgress(0, "Scanning READ BUFFER descriptors"));
 
-        var capacities = new List<(byte Id, int Capacity)>();
+        var capacities = new List<(byte Id, int Capacity, byte OffsetBoundary)>();
+        string? failure = null;
         for (byte bufId = 0; bufId <= MaxBufferId; bufId++)
         {
             ct.ThrowIfCancellationRequested();
             var desc = device.SendCommand(ScsiCommand.ReadBufferDescriptor(bufId), ScsiDirection.In,
                 new byte[4], note: $"READ BUFFER descriptor id={bufId}");
-            int cap = desc.Good && desc.Data is { Length: >= 4 } d && desc.TransferredLength >= 4
+            if (!desc.Good && !(desc.DeviceIoOk && desc.ScsiStatus == 2 && desc.SenseInfo.IllegalRequest))
+                failure ??= desc.StatusText;
+            if (desc.Good && (!desc.ValidTransferLength || desc.TransferredLength != 4))
+                failure ??= "Invalid buffer descriptor length.";
+            int cap = desc.Good && desc.ValidTransferLength && desc.Data is { Length: >= 4 } d && desc.TransferredLength >= 4
                 ? ScsiCommand.ReadBe24(d, 1)
                 : 0;
             if (cap > 0)
             {
-                capacities.Add((bufId, cap));
+                capacities.Add((bufId, cap, desc.Data![0]));
                 progress.Report(new ExtractionProgress(0, null, $"Buffer {bufId}: capacity {cap:N0} bytes"));
             }
         }
 
         if (capacities.Count == 0)
         {
+            if (failure is not null) return ExtractionResult.Failed(Id, DisplayName, failure);
             return ExtractionResult.Unsupported(Id, DisplayName,
                 "This drive does not expose any readable buffer via READ BUFFER. It likely cannot be dumped " +
                 "in software; a hardware SPI/flash programmer is probably required.");
@@ -68,12 +74,19 @@ public sealed class UniversalReadBufferMethod : IFirmwareExtractionMethod
             while (got < total)
             {
                 ct.ThrowIfCancellationRequested();
+                if (got > 0 && (target.OffsetBoundary >= 24 || (got & ((1 << target.OffsetBoundary) - 1)) != 0))
+                {
+                    stop = "next offset is outside the advertised offset boundary";
+                    break;
+                }
                 int len = Math.Min(ChunkSize, total - got);
                 var read = device.SendCommand(ScsiCommand.ReadBufferData(target.Id, got, len), ScsiDirection.In,
                     new byte[len], note: $"READ BUFFER data id={target.Id} off={got} len={len}");
                 if (!read.Good || read.Data is null)
                 {
                     stop = read.StatusText;
+                    if (!(read.DeviceIoOk && read.ScsiStatus == 2 && read.SenseInfo.IllegalRequest))
+                        failure ??= stop;
                     progress.Report(new ExtractionProgress(0, null,
                         $"Buffer {target.Id} stopped at offset {got:N0} ({read.StatusText})."));
                     break;
@@ -84,6 +97,7 @@ public sealed class UniversalReadBufferMethod : IFirmwareExtractionMethod
                 if (n <= 0 || n > len || n > read.Data.Length)
                 {
                     stop = $"invalid/empty transfer length {n}/{len}";
+                    failure ??= stop;
                     progress.Report(new ExtractionProgress(0, null,
                         $"Buffer {target.Id} returned invalid/empty length {n} at offset {got:N0}."));
                     break;
@@ -106,6 +120,7 @@ public sealed class UniversalReadBufferMethod : IFirmwareExtractionMethod
             }
         }
 
+        if (failure is not null) return ExtractionResult.Failed(Id, DisplayName, failure);
         return ExtractionResult.Unsupported(Id, DisplayName,
             $"The drive advertised {capacities.Count} buffer(s), but none returned data when read.");
     }

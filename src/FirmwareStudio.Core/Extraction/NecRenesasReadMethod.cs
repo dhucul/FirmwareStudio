@@ -59,6 +59,8 @@ public sealed class NecRenesasReadMethod : IFirmwareExtractionMethod
 
         if (!ident.AnyAccepted)
         {
+            if (ident.InconclusiveStatus is not null)
+                return ExtractionResult.Failed(Id, DisplayName, $"NEC signature probe was inconclusive: {ident.InconclusiveStatus}.");
             string why = bootRejected
                 ? $"rejected the NEC vendor read (ILLEGAL REQUEST, asc={ps.Asc:X2}/{ps.Ascq:X2})"
                 : probe.DeviceIoOk ? "did not accept the NEC vendor read" : probe.StatusText;
@@ -86,7 +88,7 @@ public sealed class NecRenesasReadMethod : IFirmwareExtractionMethod
             {
                 var ir = device.SendCommand(ScsiCommand.NecReadRam(false, idAddr, 4), ScsiDirection.In,
                     new byte[4], note: $"NEC ReadRAM 0xCC firmware-id off=0x{idAddr:X}");
-                if (!ir.Good || ir.Data is null || ir.TransferredLength < 1)
+                if (!ir.Good || !ir.ValidTransferLength || ir.Data is null || ir.TransferredLength < 1)
                     return ExtractionResult.Unsupported(Id, DisplayName,
                         $"Identified {sig.Model}, but its required firmware ID could not be read at 0x{idAddr:X} " +
                         $"({ir.StatusText}). The keyed flash read was not attempted.");

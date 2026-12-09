@@ -14,6 +14,36 @@ public sealed class ScsiDevice : IScsiDevice, IDisposable
     private readonly IScsiLogger _logger;
     private bool _disposed;
 
+    private int? _alignmentMask;
+
+    // StorageAdapterProperty, PropertyStandardQuery. The fifth DWORD is AlignmentMask.
+    private int AlignmentMask()
+    {
+        if (_alignmentMask is int known) return known;
+        byte[] query = new byte[12], descriptor = new byte[256];
+        query[0] = 1;
+        if (!Native.DeviceIoControlBytes(_handle, Native.IOCTL_STORAGE_QUERY_PROPERTY, query,
+            (uint)query.Length, descriptor, (uint)descriptor.Length, out uint received, IntPtr.Zero))
+            throw new IOException("Could not query adapter alignment.", new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
+        if (received < 20 || BitConverter.ToUInt32(descriptor, 4) < 20)
+            throw new InvalidDataException("Incomplete adapter descriptor.");
+        uint mask = BitConverter.ToUInt32(descriptor, 16);
+        if (mask >= Environment.SystemPageSize || (mask & (mask + 1)) != 0)
+            throw new InvalidDataException("Unsupported storage adapter alignment.");
+        _alignmentMask = (int)mask;
+        return (int)mask;
+    }
+
+    // The owning allocation is separate from its aligned data pointer.
+    private IntPtr AllocateTransfer(byte[] bytes, out IntPtr owner)
+    {
+        int mask = AlignmentMask();
+        owner = Marshal.AllocHGlobal(checked(bytes.Length + mask));
+        IntPtr aligned = (IntPtr)((owner.ToInt64() + mask) & ~(long)mask);
+        Marshal.Copy(bytes, 0, aligned, bytes.Length);
+        return aligned;
+    }
+
     public char DriveLetter { get; }
 
     private ScsiDevice(IntPtr handle, char driveLetter, IScsiLogger logger)
@@ -55,6 +85,7 @@ public sealed class ScsiDevice : IScsiDevice, IDisposable
         int timeoutSec = 15, string? note = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutSec);
         if (cdb.Length is 0 or > 16)
             throw new ArgumentException("CDB length must be 1..16 bytes.", nameof(cdb));
 
@@ -90,7 +121,7 @@ public sealed class ScsiDevice : IScsiDevice, IDisposable
         };
         Array.Copy(cdb, block.Sptd.Cdb, cdb.Length);
 
-        GCHandle dataGch = default;
+        IntPtr transferOwner = IntPtr.Zero;
         IntPtr p = IntPtr.Zero;
         bool ioOk;
         int win32 = 0;
@@ -102,8 +133,7 @@ public sealed class ScsiDevice : IScsiDevice, IDisposable
         {
             if (dataBuf.Length > 0)
             {
-                dataGch = GCHandle.Alloc(dataBuf, GCHandleType.Pinned);
-                block.Sptd.DataBuffer = dataGch.AddrOfPinnedObject();
+                block.Sptd.DataBuffer = AllocateTransfer(dataBuf, out transferOwner);
             }
 
             int size = Marshal.SizeOf<Native.SCSI_PASS_THROUGH_DIRECT_WITH_SENSE>();
@@ -111,18 +141,23 @@ public sealed class ScsiDevice : IScsiDevice, IDisposable
             Marshal.StructureToPtr(block, p, false);
 
             ioOk = Native.DeviceIoControl(_handle, Native.IOCTL_SCSI_PASS_THROUGH_DIRECT,
-                p, (uint)size, p, (uint)size, out _, IntPtr.Zero);
+                p, (uint)size, p, (uint)size, out uint returned, IntPtr.Zero);
             if (!ioOk) win32 = Marshal.GetLastWin32Error();
 
             var outBlock = Marshal.PtrToStructure<Native.SCSI_PASS_THROUGH_DIRECT_WITH_SENSE>(p);
+            if (ioOk && returned < block.Sptd.Length) throw new InvalidDataException("Incomplete SCSI response header.");
             status = outBlock.Sptd.ScsiStatus;
-            sense = outBlock.Sense ?? new byte[32];
+            int available = (int)Math.Min(32L, Math.Max(0L, (long)returned - block.Sptd.SenseInfoOffset));
+            int senseLength = Math.Min(available, (int)outBlock.Sptd.SenseInfoLength);
+            sense = ioOk && status == 2 ? outBlock.Sense[..senseLength] : [];
             transferred = ioOk ? outBlock.Sptd.DataTransferLength : 0;
+            if (dir == ScsiDirection.In && transferred > 0 && transferred <= dataBuf.Length)
+                Marshal.Copy(block.Sptd.DataBuffer, dataBuf, 0, (int)transferred);
         }
         finally
         {
             if (p != IntPtr.Zero) Marshal.FreeHGlobal(p);
-            if (dataGch.IsAllocated) dataGch.Free();
+            if (transferOwner != IntPtr.Zero) Marshal.FreeHGlobal(transferOwner);
         }
 
         var result = new ScsiResult
@@ -182,6 +217,7 @@ public sealed class ScsiDevice : IScsiDevice, IDisposable
     public AtaResult SendAta(byte[] taskFile, bool dataIn, byte[]? data, int timeoutSec = 10, string? note = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutSec);
         if (taskFile.Length != 8) throw new ArgumentException("ATA task file must be 8 bytes.", nameof(taskFile));
 
         byte[] dataBuf = data ?? Array.Empty<byte>();
@@ -200,7 +236,7 @@ public sealed class ScsiDevice : IScsiDevice, IDisposable
             CurrentTaskFile = (byte[])taskFile.Clone(),
         };
 
-        GCHandle dataGch = default;
+        IntPtr transferOwner = IntPtr.Zero;
         IntPtr p = IntPtr.Zero;
         bool ioOk;
         int win32 = 0;
@@ -211,8 +247,7 @@ public sealed class ScsiDevice : IScsiDevice, IDisposable
         {
             if (dataBuf.Length > 0)
             {
-                dataGch = GCHandle.Alloc(dataBuf, GCHandleType.Pinned);
-                apt.DataBuffer = dataGch.AddrOfPinnedObject();
+                apt.DataBuffer = AllocateTransfer(dataBuf, out transferOwner);
             }
 
             int size = Marshal.SizeOf<Native.ATA_PASS_THROUGH_DIRECT>();
@@ -220,18 +255,25 @@ public sealed class ScsiDevice : IScsiDevice, IDisposable
             Marshal.StructureToPtr(apt, p, false);
 
             ioOk = Native.DeviceIoControl(_handle, Native.IOCTL_ATA_PASS_THROUGH_DIRECT,
-                p, (uint)size, p, (uint)size, out _, IntPtr.Zero);
+                p, (uint)size, p, (uint)size, out uint returned, IntPtr.Zero);
             if (!ioOk) win32 = Marshal.GetLastWin32Error();
 
             var outApt = Marshal.PtrToStructure<Native.ATA_PASS_THROUGH_DIRECT>(p);
             error = outApt.CurrentTaskFile is { Length: 8 } tf ? tf[0] : (byte)0;   // Error register on return
             status = outApt.CurrentTaskFile is { Length: 8 } tf2 ? tf2[6] : (byte)0; // Status register on return
-            if (dataIn && dataBuf.Length > 0) outData = dataBuf;
+            if (ioOk && returned < apt.Length) throw new InvalidDataException("Incomplete ATA response header.");
+            if (ioOk && dataIn && dataBuf.Length > 0)
+            {
+                uint count = outApt.DataTransferLength;
+                if (count > dataBuf.Length) throw new InvalidDataException("Invalid ATA transfer count.");
+                if (count > 0) Marshal.Copy(apt.DataBuffer, dataBuf, 0, (int)count);
+                outData = count == dataBuf.Length ? dataBuf : dataBuf[..(int)count];
+            }
         }
         finally
         {
             if (p != IntPtr.Zero) Marshal.FreeHGlobal(p);
-            if (dataGch.IsAllocated) dataGch.Free();
+            if (transferOwner != IntPtr.Zero) Marshal.FreeHGlobal(transferOwner);
         }
 
         _logger.Info($"ATA cmd=0x{taskFile[6]:X2} → ioOk={ioOk} status=0x{status:X2} error=0x{error:X2}" +

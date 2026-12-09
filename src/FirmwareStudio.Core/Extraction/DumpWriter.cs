@@ -177,6 +177,20 @@ public static class DumpWriter
     /// </summary>
     private static void WriteAtomically(IFilePromotion fs, params PendingFile[] files)
     {
+        // Both write paths include a .json sidecar. Serialize saves sharing this destination.
+        string sidecar = Path.GetFullPath(files[1].TargetPath).ToUpperInvariant();
+        string key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sidecar)));
+        using var mutex = new Mutex(false, @"Global\FirmwareStudio.Save." + key);
+        bool acquired;
+        try { acquired = mutex.WaitOne(0); }
+        catch (AbandonedMutexException) { acquired = true; }
+        if (!acquired) throw new IOException("Another capture is being saved to this destination.");
+        try { PromoteFiles(fs, files); }
+        finally { mutex.ReleaseMutex(); }
+    }
+
+    private static void PromoteFiles(IFilePromotion fs, PendingFile[] files)
+    {
         bool committed = false;
         try
         {

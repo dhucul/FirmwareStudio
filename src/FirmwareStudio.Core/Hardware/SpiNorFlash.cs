@@ -7,7 +7,7 @@ namespace FirmwareStudio.Core.Hardware;
 public static class SpiNorFlash
 {
     private const int ReadChunk = 4096;
-    private const long MaxThreeByteAddress = 16L * 1024 * 1024; // 24-bit addressing ceiling
+    public const long MaxThreeByteAddress = 16L * 1024 * 1024; // 24-bit addressing ceiling
 
     // JEDEC manufacturer IDs (first RDID byte). Enough to name the common optical-drive flashes.
     private static readonly Dictionary<byte, string> Manufacturers = new()
@@ -63,8 +63,8 @@ public static class SpiNorFlash
         0xC8 => type switch { 0x60 or 0x65 => FlashVoltage.OneEightVolt,       // GigaDevice GD25LQ/WQ
                               0x40 => FlashVoltage.ThreeVolt,                  // GigaDevice GD25Q
                               _ => FlashVoltage.Unknown },
-        0x9D => type switch { 0x60 => FlashVoltage.OneEightVolt,               // ISSI IS25WP
-                              0x40 => FlashVoltage.ThreeVolt,                  // ISSI IS25LP
+        0x9D => type switch { 0x70 => FlashVoltage.OneEightVolt,               // ISSI IS25WP
+                              0x60 => FlashVoltage.ThreeVolt,                  // ISSI IS25LP
                               _ => FlashVoltage.Unknown },
         _ => FlashVoltage.Unknown,
     };

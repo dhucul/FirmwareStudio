@@ -25,7 +25,7 @@ public sealed class FirmwareImageInfo
     public string? Magic { get; init; }        // ASCII tag at offset 0 (e.g. "PLEXTORPX891SAFPLUS")
     public string? Model { get; init; }        // 0x414, 24 bytes
     public string? Version { get; init; }      // last 4 bytes
-    public string? DateCode { get; init; }     // 0xE2564, 10 bytes (best-effort; model-specific offset)
+    public string? DateCode { get; init; }     // 0xE25A4, 10 bytes (best-effort; model-specific offset)
     public IReadOnlyList<FirmwareRegion> Regions { get; init; } = [];
     public DumpAnalysis Content { get; init; } = null!;
     /// <summary>How the high-entropy body appears to be protected (e.g. ECB-mode block cipher), or null.</summary>
@@ -116,7 +116,9 @@ public static class FirmwareImage
 
         var seen = new HashSet<(ulong, ulong)>();
         long total = 0, dup = 0;
-        for (long p = body.Start; p + 16 <= body.End; p += 16)
+        const int sampleBytes = 1024 * 1024;
+        long sampleEnd = Math.Min(body.End, body.Start + sampleBytes);
+        for (long p = body.Start; p + 16 <= sampleEnd; p += 16)
         {
             if ((p & 0xFFFF) == 0) ct.ThrowIfCancellationRequested();
             ulong a = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan((int)p, 8));
@@ -127,7 +129,7 @@ public static class FirmwareImage
         // A 128-bit block space makes even one random collision astronomically unlikely, so any real excess
         // (well above 0) is structural. Require a clear margin to avoid false positives on small bodies.
         if (total >= 4096 && dup >= 64)
-            return $"{dup:N0} repeated 16-byte blocks; consistent with repeated data or an ECB-like structure, not proof of encryption";
+            return $"{dup:N0} repeated 16-byte blocks in the first {sampleEnd - body.Start:N0} bytes of this region; consistent with repeated data or an ECB-like structure, not proof of encryption";
         return null;
     }
 
@@ -140,7 +142,7 @@ public static class FirmwareImage
             ct.ThrowIfCancellationRequested();
             int end = Math.Min(off + BlockSize, data.Length);
             var span = data.AsSpan(off, end - off);
-            double h = Entropy(span);
+            double h = Entropy(span, ct);
             long nz = 0;
             foreach (byte b in span) if (b != 0) nz++;
             double nzPct = 100.0 * nz / span.Length;
@@ -154,11 +156,16 @@ public static class FirmwareImage
         // Recompute entropy/non-zero across each merged span for an accurate summary.
         for (int i = 0; i < merged.Count; i++)
         {
+            ct.ThrowIfCancellationRequested();
             var r = merged[i];
             var span = data.AsSpan((int)r.Start, (int)r.Length);
             long nz = 0;
-            foreach (byte b in span) if (b != 0) nz++;
-            merged[i] = r with { Entropy = Entropy(span), NonZeroPercent = 100.0 * nz / span.Length };
+            for (int j = 0; j < span.Length; j++)
+            {
+                if ((j & 0xFFFF) == 0) ct.ThrowIfCancellationRequested();
+                if (span[j] != 0) nz++;
+            }
+            merged[i] = r with { Entropy = Entropy(span, ct), NonZeroPercent = 100.0 * nz / span.Length };
         }
         return merged;
     }
@@ -171,11 +178,16 @@ public static class FirmwareImage
         return "config / tables";
     }
 
-    private static double Entropy(ReadOnlySpan<byte> d)
+    private static double Entropy(ReadOnlySpan<byte> d, CancellationToken ct)
     {
         if (d.Length == 0) return 0;
         Span<int> freq = stackalloc int[256];
-        foreach (byte b in d) freq[b]++;
+        freq.Clear();
+        for (int i = 0; i < d.Length; i++)
+        {
+            if ((i & 0xFFFF) == 0) ct.ThrowIfCancellationRequested();
+            freq[d[i]]++;
+        }
         double h = 0, n = d.Length;
         foreach (int f in freq)
         {

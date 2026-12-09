@@ -81,7 +81,7 @@ public static class PioneerFirmwareImage
 
     /// <summary>True if <paramref name="data"/> begins with the Pioneer microcode signature.</summary>
     public static bool LooksLikeImage(byte[] data)
-        => data.Length >= HeaderSize && data.AsSpan(0, Signature.Length).SequenceEqual(Signature);
+        => data.Length > HeaderSize && data.AsSpan(0, Signature.Length).SequenceEqual(Signature);
 
     /// <summary>Cheap-ish detector for <see cref="FirmwareFile.Identify"/>: raw image, PE with BINARY images, or a Pioneer SFX.</summary>
     public static bool Looks(byte[] data) => Parse(data).Parts.Count > 0;
@@ -99,7 +99,7 @@ public static class PioneerFirmwareImage
             {
                 DetectedKind = "raw microcode image",
                 Diagnostics = diag,
-                Parts = [ParsePart(data, "(raw image)", null, 0, 0)],
+                Parts = [ParsePart(data, "(raw image)", null, 0, 0, ct)],
             };
         }
 
@@ -122,7 +122,13 @@ public static class PioneerFirmwareImage
             if (isSfx)
                 foreach (var inner in ZipSfxExtractor.ExtractInnerExes(data, ct))
                 {
-                    var candidates = PeResourceReader.Read(inner, ct);
+                    List<PeResource> candidates;
+                    try { candidates = PeResourceReader.Read(inner, ct); }
+                    catch (InvalidDataException)
+                    {
+                        diag.Add("Skipped an unreadable inner PE resource directory.");
+                        continue;
+                    }
                     if (!candidates.Any(r => LooksLikeImage(r.Data))) continue;
                     diag.Add($"        unwrapped firmware-bearing PE ({inner.Length:N0} bytes)");
                     kind = "WinRAR SFX";
@@ -143,13 +149,13 @@ public static class PioneerFirmwareImage
             ct.ThrowIfCancellationRequested();
             if (!LooksLikeImage(r.Data)) continue;
             string src = $"resource {r.Type}/{r.Name} lang=0x{r.Lang:X}";
-            parts.Add(ParsePart(r.Data, src, r.Type, int.TryParse(r.Name, out int id) ? id : 0, r.Lang));
+            parts.Add(ParsePart(r.Data, src, r.Type, int.TryParse(r.Name, out int id) ? id : 0, r.Lang, ct));
         }
 
         return new PioneerUpdateInfo { DetectedKind = kind, Diagnostics = diag, Parts = parts };
     }
 
-    private static PioneerImagePart ParsePart(byte[] raw, string source, string? resType, int resId, int resLang)
+    private static PioneerImagePart ParsePart(byte[] raw, string source, string? resType, int resId, int resLang, CancellationToken ct)
     {
         var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -185,6 +191,18 @@ public static class PioneerFirmwareImage
         int minor = raw.Length > 0x93 ? (Digit(raw[0x92]) << 4) | Digit(raw[0x93]) : 0;
         long bodyLen = raw.Length > HeaderSize ? raw.Length - HeaderSize : 0;
 
+        var frequencies = new int[256];
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(raw.AsSpan(0, HeaderSize));
+        for (int offset = HeaderSize; offset < raw.Length;)
+        {
+            ct.ThrowIfCancellationRequested();
+            var chunk = raw.AsSpan(offset, Math.Min(65536, raw.Length - offset));
+            hash.AppendData(chunk);
+            foreach (byte b in chunk) frequencies[b]++;
+            offset += chunk.Length;
+        }
+        ct.ThrowIfCancellationRequested();
         return new PioneerImagePart
         {
             Source = source,
@@ -198,20 +216,18 @@ public static class PioneerFirmwareImage
             VersionMinor = minor,
             BodyOffset = HeaderSize,
             BodyLength = bodyLen,
-            BodyEntropy = Entropy(raw.AsSpan(HeaderSize)),
-            Sha256 = Convert.ToHexString(SHA256.HashData(raw)),
+            BodyEntropy = Entropy(frequencies, bodyLen),
+            Sha256 = Convert.ToHexString(hash.GetHashAndReset()),
             TotalSize = raw.Length,
         };
     }
 
     private static int Digit(byte b) => b is >= (byte)'0' and <= (byte)'9' ? b - '0' : 0;
 
-    private static double Entropy(ReadOnlySpan<byte> d)
+    private static double Entropy(int[] freq, long length)
     {
-        if (d.Length == 0) return 0;
-        Span<int> freq = stackalloc int[256];
-        foreach (byte b in d) freq[b]++;
-        double h = 0, n = d.Length;
+        if (length == 0) return 0;
+        double h = 0, n = length;
         foreach (int f in freq)
         {
             if (f == 0) continue;
